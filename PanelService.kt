@@ -3,7 +3,10 @@ package com.glass.panel
 import android.accessibilityservice.AccessibilityService
 import android.content.Intent
 import android.content.res.Configuration
+import android.graphics.Bitmap
 import android.graphics.Color
+import android.graphics.RenderEffect
+import android.graphics.Shader
 import android.graphics.PixelFormat
 import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CameraManager
@@ -42,26 +45,41 @@ class PanelService : AccessibilityService() {
 
     override fun onServiceConnected() {
         camera.registerTorchCallback(torchCb, main)
-        var startY = 0f
-        val strip = View(this).apply {
-            setOnTouchListener { _, e ->
-                if (e.action == MotionEvent.ACTION_DOWN) startY = e.rawY
-                if (e.action == MotionEvent.ACTION_MOVE && e.rawY - startY > dp(30)) open()
-                true
-            }
-        }
-        val lp = WindowManager.LayoutParams(resources.displayMetrics.widthPixels * 2 / 5, dp(36),
-            WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
+        val cut = getSystemService(android.hardware.display.DisplayManager::class.java)
+            .getDisplay(Display.DEFAULT_DISPLAY).cutout?.boundingRectTop
+        val hole = cut != null && !cut.isEmpty
+        val width = if (hole) cut!!.width() + dp(20) else dp(72)
+        val height = if (hole) cut!!.bottom + dp(14) else dp(44)
+        val button = View(this).apply { contentDescription = "Open Glass Panel"; setOnClickListener { open() } }
+        val lp = WindowManager.LayoutParams(width, height, WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
             WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
                 WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS, PixelFormat.TRANSLUCENT)
-        lp.gravity = Gravity.TOP or Gravity.END
-        wm.addView(strip, lp); trigger = strip
+        lp.gravity = Gravity.TOP or Gravity.LEFT
+        lp.x = if (hole) cut!!.left - dp(10) else (resources.displayMetrics.widthPixels - width) / 2
+        lp.layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
+        wm.addView(button, lp); trigger = button
+    }
+
+    private var snap: Bitmap? = null
+    private var opening = false
+
+    private fun open() {
+        if (panel != null || opening) return
+        snap = null
+        if (wm.isCrossWindowBlurEnabled) { show(); return }
+        opening = true
+        takeScreenshot(Display.DEFAULT_DISPLAY, mainExecutor, object : TakeScreenshotCallback {
+            override fun onSuccess(r: ScreenshotResult) {
+                snap = Bitmap.wrapHardwareBuffer(r.hardwareBuffer, r.colorSpace)?.copy(Bitmap.Config.ARGB_8888, false)
+                r.hardwareBuffer.close(); opening = false; show()
+            }
+            override fun onFailure(code: Int) { opening = false; show() }
+        })
     }
 
     private fun close() { panel?.let { wm.removeView(it) }; panel = null }
 
-    private fun open() {
-        if (panel != null) return
+    private fun show() {
         val col = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(20), dp(60), dp(20), dp(40)) }
         val unit = (resources.displayMetrics.widthPixels - dp(40)) / 4
         fun row() = LinearLayout(this).also { col.addView(it) }
@@ -108,15 +126,15 @@ class PanelService : AccessibilityService() {
         val left = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         val rot = Settings.System.getInt(contentResolver, "accelerometer_rotation", 1) == 1
         val dnd = flag("zen_mode")
-        listOf(tile("🔒", "Rotation lock", !rot, orange) { sh("settings put system accelerometer_rotation ${if (rot) 0 else 1}") },
+        listOf(tile("🔒", "Rotation lock", !rot, orange) { rotation(if (rot) 0 else 1) },
             tile("🌙", "Focus", dnd, 0xFF5E5CE6.toInt()) { sh("cmd notification set_dnd ${if (dnd) "off" else "on"}") })
             .forEach { left.addView(it, LinearLayout.LayoutParams(unit * 2 - dp(10), unit - dp(10)).apply { setMargins(dp(5), dp(5), dp(5), dp(5)) }) }
         mid.addView(left)
         val bright = Settings.System.getInt(contentResolver, Settings.System.SCREEN_BRIGHTNESS, 128) / 255f
-        mid.cell(Slider(this, "☀", bright.coerceIn(0f, 1f)) { sh("cmd display set-brightness $it", false) }, 1, 2)
+        mid.cell(Slider(this, "☀", bright.coerceIn(0f, 1f)) { brightness(it) }, 1, 2)
         val max = audio.getStreamMaxVolume(AudioManager.STREAM_MUSIC)
         mid.cell(Slider(this, "🔊", audio.getStreamVolume(AudioManager.STREAM_MUSIC) / max.toFloat()) {
-            audio.setStreamVolume(AudioManager.STREAM_MUSIC, Math.round(it * max), 0) }, 1, 2)
+            volume(Math.round(it * max)) }, 1, 2)
 
         row().apply {
             cell(tile("🔦", "Torch", torch) { flashId()?.let { camera.setTorchMode(it, !torch); torch = !torch; reopen() } })
@@ -147,39 +165,87 @@ class PanelService : AccessibilityService() {
         }
         root.addView(col); root.isFillViewport = true
         col.setOnClickListener { close() }
-        val blur = wm.isCrossWindowBlurEnabled
-        root.setBackgroundColor(if (blur) 0x40000000 else 0xE6202028.toInt())
+        val live = wm.isCrossWindowBlurEnabled
+        val frame = FrameLayout(this)
+        snap?.let { frame.addView(ImageView(this).apply {
+            setImageBitmap(it); scaleType = ImageView.ScaleType.CENTER_CROP
+            setRenderEffect(RenderEffect.createBlurEffect(80f, 80f, Shader.TileMode.CLAMP)) }) }
+        frame.addView(root)
+        root.setBackgroundColor(if (live || snap != null) 0x50000000 else 0xE6202028.toInt())
         val lp = WindowManager.LayoutParams(-1, -1, WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
             WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or WindowManager.LayoutParams.FLAG_BLUR_BEHIND, PixelFormat.TRANSLUCENT)
-        lp.blurBehindRadius = 90
-        wm.addView(root, lp); panel = root
-        root.alpha = 0f; col.translationY = -dp(60).toFloat()
-        root.animate().alpha(1f).setDuration(180); col.animate().translationY(0f).setDuration(260)
+        lp.blurBehindRadius = 150
+        lp.layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
+        wm.addView(frame, lp); panel = frame
+        frame.alpha = 0f; frame.animate().alpha(1f).setDuration(200)
+        col.pivotX = resources.displayMetrics.widthPixels / 2f; col.pivotY = 0f
+        col.scaleX = .82f; col.scaleY = .82f
+        col.animate().scaleX(1f).scaleY(1f).setDuration(380)
+            .setInterpolator(android.view.animation.OvershootInterpolator(1.1f))
     }
 
-    private fun reopen() { close(); open() }
+    private fun reopen() { close(); show() }
     private fun launch(i: Intent) {
         close()
         try { startActivity(i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) }
         catch (e: Exception) { Toast.makeText(this, "No app found for this", Toast.LENGTH_SHORT).show() }
     }
 
-    private fun ready() = (Shizuku.pingBinder() && Shizuku.checkSelfPermission() == 0).also {
-        if (!it) Toast.makeText(this, "Start Shizuku and allow Glass Panel", Toast.LENGTH_SHORT).show() }
+    private fun hasShizuku() = try { Shizuku.pingBinder() && Shizuku.checkSelfPermission() == 0 } catch (e: Exception) { false }
+    private fun say(t: String) = main.post { Toast.makeText(this, t, Toast.LENGTH_LONG).show() }
+    private fun ready() = hasShizuku().also { if (!it) say("Open Glass Panel and allow Shizuku") }
 
     private fun exec(cmd: String) = thread {
         try {
             val m = Shizuku::class.java.getDeclaredMethod("newProcess",
                 Array<String>::class.java, Array<String>::class.java, String::class.java)
             m.isAccessible = true
-            (m.invoke(null, arrayOf("sh", "-c", cmd), null, null) as Process).waitFor()
-        } catch (e: Exception) { android.util.Log.e("GlassPanel", cmd, e) }
+            val p = m.invoke(null, arrayOf("sh", "-c", "$cmd 2>&1"), null, null) as Process
+            val out = p.inputStream.bufferedReader().readText()
+            if (p.waitFor() != 0) say("Failed: $cmd\n${out.take(150)}")
+        } catch (e: Exception) { say("Shizuku error: ${e.cause ?: e}") }
     }
 
-    private fun sh(cmd: String, refresh: Boolean = true) {
-        if (!ready()) return
-        exec(cmd)
-        if (refresh) main.postDelayed({ if (panel != null) reopen() }, 900)
+    private fun sh(cmd: String) {
+        if (hasShizuku()) {
+            exec(cmd)
+            main.postDelayed({ if (panel != null) reopen() }, 1200)
+            return
+        }
+        say("Shizuku is off, opening settings")
+        launch(Intent(when {
+            "wifi" in cmd -> Settings.Panel.ACTION_WIFI
+            "bluetooth" in cmd -> Settings.ACTION_BLUETOOTH_SETTINGS
+            "airplane" in cmd -> Settings.ACTION_AIRPLANE_MODE_SETTINGS
+            "svc data" in cmd -> Settings.Panel.ACTION_INTERNET_CONNECTIVITY
+            "power" in cmd -> Settings.ACTION_BATTERY_SAVER_SETTINGS
+            "uimode" in cmd -> Settings.ACTION_DISPLAY_SETTINGS
+            else -> Settings.ACTION_SETTINGS
+        }))
+    }
+
+    private fun brightness(v: Float) {
+        if (Settings.System.canWrite(this))
+            Settings.System.putInt(contentResolver, Settings.System.SCREEN_BRIGHTNESS_MODE, 0)
+        when {
+            hasShizuku() -> exec("cmd display set-brightness $v")
+            Settings.System.canWrite(this) -> Settings.System.putInt(contentResolver,
+                Settings.System.SCREEN_BRIGHTNESS, (v * 255).toInt().coerceAtLeast(1))
+            else -> say("Open Glass Panel and allow Modify system settings")
+        }
+    }
+
+    private fun volume(level: Int) {
+        try { audio.setStreamVolume(AudioManager.STREAM_MUSIC, level, AudioManager.FLAG_SHOW_UI) }
+        catch (e: Exception) { say("Volume blocked: ${e.message}") }
+        if (audio.getStreamVolume(AudioManager.STREAM_MUSIC) != level && hasShizuku())
+            exec("cmd media_session volume --stream 3 --set $level")
+    }
+
+    private fun rotation(auto: Int) {
+        if (Settings.System.canWrite(this)) {
+            Settings.System.putInt(contentResolver, Settings.System.ACCELEROMETER_ROTATION, auto); reopen()
+        } else sh("settings put system accelerometer_rotation $auto")
     }
 
     private fun record() {
